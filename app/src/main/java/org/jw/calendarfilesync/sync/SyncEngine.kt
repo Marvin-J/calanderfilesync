@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -85,8 +86,14 @@ class SyncEngine(
         val scans = scan(selected, dirNames)
         val filesStart = folder.listAll(treeUri)
 
+        // Directory name -> local calendar id, for the selected calendars only. Imports are gated on
+        // this: a folder directory is imported only into a calendar the user chose to sync. Calendars
+        // present in the folder but not chosen are created/imported explicitly from Settings, never
+        // automatically here (a background sync can't ask which calendar to create).
+        val dirToCalId = selected.associate { dirNames.getValue(it.id) to it.id }
+
         // Early-out: nothing changed on either side since the last completed sync.
-        val signature = signature(scans.map { it.meta }, filesStart)
+        val signature = signature(scans.map { it.meta }, filesStart, selectedDirs)
         if (signature == cfg.lastSyncSignature) {
             settings.recordSyncResult(now(), "No changes")
             return@withLock SyncResult(ok = true, message = "No changes")
@@ -166,8 +173,10 @@ class SyncEngine(
             }
         }
 
-        // ---- Phase B: folder -> device (skip uids the device already reconciled this cycle) ----
-        val toImport = filesStart.filter { !it.isConflict && it.uid !in handledUids }
+        // ---- Phase B: folder -> device (only for selected calendars' directories) ----
+        val toImport = filesStart.filter {
+            !it.isConflict && it.uid !in handledUids && it.calendarDir in dirToCalId
+        }
         toImport.forEachIndexed { i, rf ->
             onProgress(SyncProgress("Importing files", i, toImport.size))
             runCatching {
@@ -188,8 +197,7 @@ class SyncEngine(
                     dao.upsertMapping(refreshed); mappingByUid[rf.uid] = refreshed
                     return@runCatching
                 }
-                val targetCalId = targetCalendarForDir(rf.calendarDir, allCalendars)
-                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "No target calendar for ${rf.calendarDir}"); return@runCatching }
+                val targetCalId = dirToCalId[rf.calendarDir] ?: return@runCatching
                 val eventId = calendar.upsert(record, targetCalId, mapping?.localEventId)
                     ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to write event"); return@runCatching }
                 val m = EventMapping(
@@ -311,7 +319,7 @@ class SyncEngine(
         // Record the settled state so the next idle tick can early-out. Re-scan since Phase A/B may
         // have stamped UID_2445 / created events (which changes the scan terms).
         val endScans = scan(selected, dirNames)
-        settings.setLastSyncSignature(signature(endScans.map { it.meta }, filesAfter))
+        settings.setLastSyncSignature(signature(endScans.map { it.meta }, filesAfter, selectedDirs))
 
         dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)
 
@@ -344,9 +352,14 @@ class SyncEngine(
             val text = folder.read(treeUri, conflict.docId)
             val record = text?.let { ICalCodec.decode(it, conflict.uid) }?.copy(uid = conflict.uid)
             if (record != null) {
-                val targetCalId = targetCalendarForDir(conflict.calendarDir, calendar.listCalendars())
+                val existing = dao.getMappingByUid(conflict.uid)
+                // The conflicted event already lives on the device (both sides edited it): its
+                // calendar is the mapping's, or a device calendar matching the conflict's directory.
+                val targetCalId = existing?.localCalendarId
+                    ?: calendar.listCalendars().firstOrNull {
+                        it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == conflict.calendarDir
+                    }?.id
                 if (targetCalId != null) {
-                    val existing = dao.getMappingByUid(conflict.uid)
                     calendar.upsert(record, targetCalId, existing?.localEventId)
                     // Force the base <uid>.ics to be re-exported from the (now-updated) device copy.
                     existing?.let { dao.upsertMapping(it.copy(lastContentHash = null, lastPhoneSignature = null)) }
@@ -410,36 +423,53 @@ class SyncEngine(
                 accountType = cal.accountType,
                 accountName = cal.accountName,
                 displayName = cal.displayName,
-                isAppOwnedLocal = cal.isLocal && cal.accountName == CalendarRepository.LOCAL_ACCOUNT_NAME,
+                isAppOwnedLocal = cal.isLocal,
             ),
         )
     }
 
-    /** Resolve which local calendar imports for [dirName] should land in, creating one if needed. */
-    private suspend fun targetCalendarForDir(dirName: String, allCalendars: List<CalendarInfo>): Long? {
-        dao.getCalendarMapping(dirName)?.localCalendarId?.let { id ->
-            if (allCalendars.any { it.id == id && it.isWritable }) return id
+    /**
+     * Calendar directories present in the sync folder that this device has no calendar for yet —
+     * i.e. candidates the user can choose to import. A directory is offered only when no device
+     * calendar's (sanitized) display name already matches it.
+     */
+    suspend fun importableFolderCalendars(): List<String> {
+        val cfg = settings.snapshot()
+        val treeUri = cfg.folderUri?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return emptyList()
+        if (!folder.isAccessible(treeUri)) return emptyList()
+        val localNames = calendar.listCalendars().map { FolderRepository.sanitizeDirName(it.displayName) }.toSet()
+        return folder.listCalendarDirs(treeUri).map { it.name }.filter { it !in localNames }.sorted()
+    }
+
+    /**
+     * Act on the user's choice to import a folder calendar [dirName]: reuse a same-named writable
+     * device calendar if one exists, otherwise create an offline (device-local) calendar named
+     * [dirName] under the device's own calendars. Either way it is added to the selected set so the
+     * next sync imports its events (and it becomes fully bidirectional). Returns false if creation
+     * failed.
+     */
+    suspend fun importFolderCalendar(dirName: String): Boolean = mutex.withLock {
+        val existing = calendar.listCalendars()
+            .firstOrNull { it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == dirName }
+        val key = if (existing != null) {
+            ensureCalendarMapping(dirName, existing)
+            existing.key
+        } else {
+            val newId = calendar.ensureLocalCalendar(dirName) ?: return@withLock false
+            // Re-read to get the created calendar's exact key (its account is the device's offline
+            // account, not the directory name).
+            val created = calendar.listCalendars().firstOrNull { it.id == newId } ?: return@withLock false
+            dao.upsertCalendarMapping(
+                CalendarMapping(
+                    directoryName = dirName, localCalendarId = newId,
+                    accountType = created.accountType, accountName = created.accountName,
+                    displayName = created.displayName, isAppOwnedLocal = true,
+                ),
+            )
+            created.key
         }
-        // Match an existing writable calendar whose sanitized name equals the directory.
-        allCalendars.firstOrNull { it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == dirName }
-            ?.let { match ->
-                ensureCalendarMapping(dirName, match)
-                return match.id
-            }
-        // Otherwise create an app-owned LOCAL calendar as the import target, and opt it into the
-        // selected set so a calendar received from a peer becomes fully bidirectional next cycle
-        // (exported, deletion-tracked) rather than import-only.
-        val newId = calendar.ensureLocalCalendar(dirName) ?: return null
-        dao.upsertCalendarMapping(
-            CalendarMapping(
-                directoryName = dirName, localCalendarId = newId,
-                accountType = "LOCAL", accountName = CalendarRepository.LOCAL_ACCOUNT_NAME,
-                displayName = dirName, isAppOwnedLocal = true,
-            ),
-        )
-        val createdKey = "LOCAL|${CalendarRepository.LOCAL_ACCOUNT_NAME}|$dirName"
-        settings.setSelectedCalendars(settings.snapshot().selectedCalendars + createdKey)
-        return newId
+        settings.setSelectedCalendars(settings.snapshot().selectedCalendars + key)
+        true
     }
 
     private suspend fun fail(reason: String): SyncResult {
@@ -458,20 +488,27 @@ class SyncEngine(
         private const val DELETE_SAFETY_MIN = 5
 
         /**
-         * Order-independent fingerprint of the device + folder state. Any event add/edit/delete
-         * changes a per-event signature (so the device terms move); any file add/edit/delete/rename
-         * or a new conflict file changes the folder terms. Equal signatures ⇒ nothing to sync.
+         * Order-independent fingerprint of the device + folder state for the *selected* calendars.
+         * Any event add/edit/delete changes a per-event signature (so the device terms move); any
+         * file add/edit/delete/rename in a selected calendar's directory, a new conflict file, or a
+         * change to which calendars are selected changes the folder/selection terms. Equal signatures
+         * ⇒ nothing to sync.
+         *
+         * Only files in [selectedDirs] count: a file waiting in a directory the user just chose to
+         * sync must move the signature (else the newly-selected calendar would never import), while
+         * files in calendars the user isn't syncing must not.
          */
-        fun signature(events: List<EventMeta>, files: List<RemoteFile>): String {
+        fun signature(events: List<EventMeta>, files: List<RemoteFile>, selectedDirs: Set<String>): String {
             val evSum = events.sumOf {
                 (it.uid?.hashCode()?.toLong() ?: it.eventId) * 1_000_003L + it.signature.hashCode().toLong()
             }
-            val normal = files.filter { !it.isConflict }
+            val normal = files.filter { !it.isConflict && it.calendarDir in selectedDirs }
             val fileSum = normal.sumOf {
                 "${it.calendarDir}/${it.uid}".hashCode().toLong() * 131L + it.modified * 31L + it.size
             }
-            val conflicts = files.size - normal.size
-            return "${events.size}|$evSum|${normal.size}|$fileSum|$conflicts"
+            val conflicts = files.count { it.isConflict }
+            val dirTerm = selectedDirs.sumOf { it.hashCode().toLong() }
+            return "${events.size}|$evSum|${normal.size}|$fileSum|$conflicts|${selectedDirs.size}|$dirTerm"
         }
     }
 }

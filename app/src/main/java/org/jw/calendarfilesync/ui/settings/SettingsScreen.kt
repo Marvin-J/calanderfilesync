@@ -64,9 +64,16 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
     val folderUri by container.settings.folderUri.collectAsStateWithLifecycle(null)
     val selectedKeys by container.settings.selectedCalendars.collectAsStateWithLifecycle(emptySet())
 
-    // Load the device's calendars once (off the main thread).
-    val calendars by produceState<List<CalendarInfo>?>(initialValue = null) {
+    // Bumped after importing a folder calendar to reload the lists below.
+    var refresh by remember { mutableStateOf(0) }
+
+    // Load the device's calendars (off the main thread).
+    val calendars by produceState<List<CalendarInfo>?>(initialValue = null, refresh) {
         value = withContext(Dispatchers.IO) { container.calendarRepository.listCalendars() }
+    }
+    // Calendars found in the sync folder that this device doesn't have yet.
+    val importable by produceState<List<String>?>(initialValue = null, refresh, folderUri) {
+        value = withContext(Dispatchers.IO) { container.syncEngine.importableFolderCalendars() }
     }
 
     val folderLauncher = rememberLauncherForActivityResult(
@@ -114,6 +121,22 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                 }
             }
 
+            val imp = importable
+            if (!imp.isNullOrEmpty()) {
+                HorizontalDivider()
+                SectionHeader("Available in the sync folder")
+                InfoText("Found in the folder but not on this device yet. Import to create an offline calendar and sync it.")
+                imp.forEach { dir ->
+                    ImportRow(dir) {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) { container.syncEngine.importFolderCalendar(dir) }
+                            if (ok) SyncScheduler.syncNow(context)
+                            refresh++
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider()
             SectionHeader("Sync frequency")
             SettingsRepository.INTERVAL_OPTIONS.forEach { minutes ->
@@ -152,6 +175,24 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             }
             Spacer(Modifier.height(24.dp))
         }
+    }
+}
+
+@Composable
+private fun ImportRow(dirName: String, onImport: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(dirName, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "In the sync folder",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        OutlinedButton(onClick = onImport) { Text("Import") }
     }
 }
 

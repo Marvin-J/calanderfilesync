@@ -22,11 +22,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,7 +41,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.jw.calendarfilesync.AppContainer
 import org.jw.calendarfilesync.data.prefs.SettingsRepository
 import org.jw.calendarfilesync.sync.SyncScheduler
@@ -50,6 +59,7 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val wm = WorkManager.getInstance(context)
+    val scope = rememberCoroutineScope()
 
     val syncedCount by container.settings.syncedCount.collectAsStateWithLifecycle(0)
     val conflictCount by container.syncDao.observeConflictCount().collectAsStateWithLifecycle(0)
@@ -66,6 +76,13 @@ fun HomeScreen(
         .map { list -> list.any { it.state == WorkInfo.State.RUNNING } }
         .collectAsStateWithLifecycle(false)
     val isSyncing = runningInfos.isNotEmpty() || periodicRunning
+
+    // Calendars present in the sync folder that aren't on this device yet — offered for import.
+    // Re-checked after an import and whenever a sync completes (lastSyncAt changes).
+    var importRefresh by remember { mutableIntStateOf(0) }
+    val importable by produceState<List<String>>(emptyList(), importRefresh, lastSyncAt, isSyncing) {
+        value = withContext(Dispatchers.IO) { container.syncEngine.importableFolderCalendars() }
+    }
 
     Scaffold(
         topBar = {
@@ -128,6 +145,49 @@ fun HomeScreen(
                         Column {
                             Text("$conflictCount conflict file(s)", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
                             Text("Tap to resolve", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        }
+                    }
+                }
+            }
+
+            if (importable.isNotEmpty()) {
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            "Calendars available to import",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        Text(
+                            "Found in the sync folder but not on this device yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        importable.forEach { dir ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    dir,
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                OutlinedButton(onClick = {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            container.syncEngine.importFolderCalendar(dir)
+                                        }
+                                        if (ok) SyncScheduler.syncNow(context)
+                                        importRefresh++
+                                    }
+                                }) { Text("Import") }
+                            }
                         }
                     }
                 }

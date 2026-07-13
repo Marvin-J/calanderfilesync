@@ -73,10 +73,21 @@ Key invariants (do not break):
 - **Stable UID = `Events.UID_2445`.** Generated and written back when blank; a
   `(localCalendarId, localEventId) → uid` association in `EventMapping` is the backstop if an OEM
   provider drops the write.
-- **Imports land in an app-owned LOCAL calendar** created in sync-adapter mode
-  (`CALLER_IS_SYNCADAPTER=true`, `ACCOUNT_TYPE_LOCAL`, `CAL_ACCESS_OWNER`) — see
-  `CalendarRepository.ensureLocalCalendar`. A received calendar is auto-added to the selected set so
-  it becomes fully bidirectional.
+- **Imports are gated on the user's selection; the engine never auto-creates calendars.** Phase B
+  imports a file only when its directory maps to a *selected* calendar (`dirToCalId`). Calendar
+  directories in the folder that this device has no calendar for are surfaced to the user — both on
+  the **Home screen** (an "available to import" banner) and in **Settings** ("Available in the sync
+  folder") — and imported only when the user taps Import → `SyncEngine.importFolderCalendar` reuses a
+  same-named writable device calendar, or creates an **offline (device-local) calendar** in
+  sync-adapter mode (`CALLER_IS_SYNCADAPTER=true`, `ACCOUNT_TYPE_LOCAL`, `CAL_ACCESS_OWNER`), then adds
+  it to the selected set. `SyncEngine.importableFolderCalendars()` lists the candidates.
+- **Offline calendars are filed under the device's existing offline account**, not one account per
+  calendar. `CalendarRepository.ensureLocalCalendar` calls `offlineAccountName()`, which reuses the
+  account of an existing local calendar (identified as a local account whose calendar's display name
+  differs from the account name — a genuine shared account like Etar's locale-dependent
+  "Offline calendar"/"Offline agenda"), falling back to `DEFAULT_OFFLINE_ACCOUNT` only on a device
+  with no offline calendar yet. This makes imported calendars group with the user's own offline
+  calendars in Etar rather than each spawning a separate account.
 - **`ICalCodec` is hand-rolled, not library-backed, on purpose** (`data/ical/ICalCodec.kt`). Two
   devices must emit **byte-identical** files or Syncthing manufactures spurious conflicts; a general
   iCal library adds a live `DTSTAMP`, tzdb-dependent `VTIMEZONE` blocks, and reserialised `RRULE`.

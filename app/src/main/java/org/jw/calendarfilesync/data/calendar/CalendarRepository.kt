@@ -59,7 +59,13 @@ class CalendarRepository(private val context: Context) {
     private val resolver get() = context.contentResolver
 
     companion object {
-        const val LOCAL_ACCOUNT_NAME = "Calendar File Sync"
+        /**
+         * Used only on a device with no offline calendar yet to copy an account name from. Matches
+         * Etar's `offline_account_name` string (English), so a fresh device groups with Etar's own
+         * offline calendars. When an offline calendar already exists, [offlineAccountName] reuses its
+         * account instead — which is what adapts to Etar's localized name (e.g. Dutch "Offline agenda").
+         */
+        private const val DEFAULT_OFFLINE_ACCOUNT = "Offline Calendar"
 
         // Documented, stable CalendarContract ints (kept local for clarity).
         private const val CAL_ACCESS_CONTRIBUTOR = 500
@@ -103,31 +109,48 @@ class CalendarRepository(private val context: Context) {
     }
 
     /**
-     * Create (or reuse) an app-owned LOCAL calendar with [displayName]. Requires sync-adapter mode
-     * to insert into Calendars; writing events into it afterward needs only WRITE_CALENDAR.
+     * Create (or reuse) an offline (device-local) calendar named [displayName]. It is placed under
+     * the device's existing offline account (the one the user's own offline calendars already use,
+     * e.g. Etar's "Offline calendar"/"Offline agenda") so imported calendars group with them rather
+     * than each spawning its own account. Requires sync-adapter mode to insert into Calendars;
+     * writing events into it afterward needs only WRITE_CALENDAR.
      */
     fun ensureLocalCalendar(displayName: String): Long? {
+        val account = offlineAccountName()
         listCalendars().firstOrNull {
-            it.isLocal && it.accountName == LOCAL_ACCOUNT_NAME && it.displayName == displayName
+            it.isLocal && it.accountName == account && it.displayName == displayName
         }?.let { return it.id }
 
         val uri = Calendars.CONTENT_URI.buildUpon()
             .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
-            .appendQueryParameter(Calendars.ACCOUNT_NAME, LOCAL_ACCOUNT_NAME)
+            .appendQueryParameter(Calendars.ACCOUNT_NAME, account)
             .appendQueryParameter(Calendars.ACCOUNT_TYPE, CalendarContract.ACCOUNT_TYPE_LOCAL)
             .build()
         val values = ContentValues().apply {
-            put(Calendars.ACCOUNT_NAME, LOCAL_ACCOUNT_NAME)
+            put(Calendars.ACCOUNT_NAME, account)
             put(Calendars.ACCOUNT_TYPE, CalendarContract.ACCOUNT_TYPE_LOCAL)
             put(Calendars.NAME, displayName)
             put(Calendars.CALENDAR_DISPLAY_NAME, displayName)
             put(Calendars.CALENDAR_ACCESS_LEVEL, CAL_ACCESS_OWNER)
-            put(Calendars.OWNER_ACCOUNT, LOCAL_ACCOUNT_NAME)
+            put(Calendars.OWNER_ACCOUNT, account)
             put(Calendars.VISIBLE, 1)
             put(Calendars.SYNC_EVENTS, 1)
             put(Calendars.CALENDAR_TIME_ZONE, TimeZone.getDefault().id)
         }
         return runCatching { resolver.insert(uri, values)?.let { ContentUris.parseId(it) } }.getOrNull()
+    }
+
+    /**
+     * The account name to file imported offline calendars under. Prefers the device's existing
+     * shared offline account — identified as a local account hosting a calendar whose display name
+     * differs from the account name (a genuine shared account like "Offline agenda", as opposed to a
+     * per-calendar account). Falls back to any local account, then to a sensible default.
+     */
+    private fun offlineAccountName(): String {
+        val locals = listCalendars().filter { it.isLocal && !it.accountName.isNullOrBlank() }
+        locals.firstOrNull { it.accountName != it.displayName }?.let { return it.accountName!! }
+        locals.firstOrNull()?.let { return it.accountName!! }
+        return DEFAULT_OFFLINE_ACCOUNT
     }
 
     // ---- change detection ----

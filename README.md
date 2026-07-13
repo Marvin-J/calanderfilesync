@@ -38,9 +38,10 @@ different path, so Syncthing would never see a conflict.
 Detected `*.sync-conflict-*.ics` files are surfaced in the app's **Conflicts** screen for you to
 resolve ("keep device version" / "use this file"); they're never imported silently.
 
-Calendars are matched across devices by their **directory name** (the sanitized display name). A
-calendar received from a peer that doesn't exist here is created as a local calendar and then synced
-like any other.
+Calendars are matched across devices by their **directory name** (the sanitized display name). When
+the sync folder contains a calendar this device doesn't have yet, it appears in
+**Settings → Available in the sync folder**; tap **Import** to create it as an offline calendar (or
+reuse a same-named one) and start syncing it. The app never creates calendars behind your back.
 
 ## Building
 
@@ -70,8 +71,9 @@ GRADLE=~/androidbuild/gradle-8.13/bin/gradle
    broad storage permission needed).
 4. Optionally allow the app to **ignore battery optimizations** for reliable background sync.
 
-Then open **Settings → Calendars to sync** and enable the calendars you want. The next sync writes
-each as a directory of `.ics` files.
+Then open **Settings → Calendars to sync** and enable the calendars you want to export. The next
+sync writes each as a directory of `.ics` files. On another device, calendars arriving via Syncthing
+show under **Settings → Available in the sync folder** — tap **Import** to create and sync them.
 
 ## Syncthing setup
 
