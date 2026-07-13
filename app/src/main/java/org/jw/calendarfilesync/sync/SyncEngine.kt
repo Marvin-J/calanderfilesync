@@ -1,0 +1,477 @@
+package org.jw.calendarfilesync.sync
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.jw.calendarfilesync.data.calendar.CalendarInfo
+import org.jw.calendarfilesync.data.calendar.CalendarRepository
+import org.jw.calendarfilesync.data.calendar.EventMeta
+import org.jw.calendarfilesync.data.db.CalendarMapping
+import org.jw.calendarfilesync.data.db.ConflictEntry
+import org.jw.calendarfilesync.data.db.EventMapping
+import org.jw.calendarfilesync.data.db.SyncDao
+import org.jw.calendarfilesync.data.db.SyncEvent
+import org.jw.calendarfilesync.data.db.SyncEventType
+import org.jw.calendarfilesync.data.files.FolderRepository
+import org.jw.calendarfilesync.data.files.RemoteFile
+import org.jw.calendarfilesync.data.ical.ICalCodec
+import org.jw.calendarfilesync.data.prefs.SettingsRepository
+
+data class SyncProgress(val phase: String, val done: Int, val total: Int)
+
+data class SyncResult(
+    val ok: Boolean,
+    val exported: Int = 0,
+    val imported: Int = 0,
+    val deletedOnDevice: Int = 0,
+    val deletedInFolder: Int = 0,
+    val conflicts: Int = 0,
+    val errors: Int = 0,
+    val message: String,
+)
+
+/**
+ * Runs one full bidirectional sync cycle. Guarded by a mutex so a periodic run and a manual
+ * "Sync now" never overlap. Change detection: because CalendarContract exposes no per-event
+ * last-modified to a non-sync adapter, the cheap signal is a per-event metadata signature (from
+ * bulk cursor scans, no ICS building); an event/file is read and encoded only when that signal or
+ * the file's mtime+size differs from what the Room mapping recorded. A content hash then breaks the
+ * export↔import feedback loop.
+ */
+class SyncEngine(
+    private val context: Context,
+    private val dao: SyncDao,
+    private val calendar: CalendarRepository,
+    private val folder: FolderRepository,
+    private val settings: SettingsRepository,
+) {
+    private val mutex = Mutex()
+
+    /** One event on the device, tagged with the calendar it belongs to. */
+    private data class ScanEntry(val cal: CalendarInfo, val dirName: String, val meta: EventMeta)
+
+    fun hasCalendarPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) ==
+            PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) ==
+            PackageManager.PERMISSION_GRANTED
+
+    suspend fun sync(onProgress: (SyncProgress) -> Unit = {}): SyncResult = mutex.withLock {
+        val cfg = settings.snapshot()
+        if (cfg.folderUri == null) return@withLock fail("No folder selected")
+        if (!hasCalendarPermission()) return@withLock fail("Calendar permission not granted")
+        if (cfg.selectedCalendars.isEmpty()) return@withLock fail("No calendars selected")
+        val treeUri = runCatching { Uri.parse(cfg.folderUri) }.getOrNull()
+            ?: return@withLock fail("Invalid folder")
+        if (!folder.isAccessible(treeUri)) return@withLock fail("Folder no longer accessible")
+
+        var exported = 0
+        var imported = 0
+        var deletedDevice = 0
+        var deletedFolder = 0
+        var errors = 0
+
+        // Resolve selected calendars and assign each a (deterministic, collision-free) directory name.
+        val allCalendars = calendar.listCalendars()
+        val selected = allCalendars.filter { it.key in cfg.selectedCalendars }
+        val dirNames = assignDirNames(selected)
+        val selectedDirs = dirNames.values.toSet()
+
+        // Cheap reads we need regardless — reused for the early-out and the full cycle.
+        val scans = scan(selected, dirNames)
+        val filesStart = folder.listAll(treeUri)
+
+        // Early-out: nothing changed on either side since the last completed sync.
+        val signature = signature(scans.map { it.meta }, filesStart)
+        if (signature == cfg.lastSyncSignature) {
+            settings.recordSyncResult(now(), "No changes")
+            return@withLock SyncResult(ok = true, message = "No changes")
+        }
+
+        val mappingByUid = dao.getAllMappings().associateBy { it.uid }.toMutableMap()
+
+        // ---- Phase A: device -> folder ----
+        val handledUids = HashSet<String>()
+        for (cal in selected) {
+            val dirName = dirNames.getValue(cal.id)
+            ensureCalendarMapping(dirName, cal)
+            val calScans = scans.filter { it.cal.id == cal.id }
+            // Resolve uids and pick which events actually changed (cheap signal).
+            val changed = LinkedHashMap<Long, String>() // eventId -> uid
+            val metaByUid = HashMap<String, EventMeta>()
+            for (entry in calScans) {
+                val uid = entry.meta.uid ?: resolveOrCreateUid(cal.id, entry.meta.eventId)
+                handledUids += uid
+                metaByUid[uid] = entry.meta
+                val mapping = mappingByUid[uid]
+                if (mapping == null || mapping.lastPhoneSignature != entry.meta.signature) {
+                    changed[entry.meta.eventId] = uid
+                }
+            }
+            if (changed.isEmpty()) continue
+
+            val dirDocId = folder.ensureCalendarDir(treeUri, dirName)
+            if (dirDocId == null) {
+                errors++
+                logEvent(SyncEventType.ERROR, null, "Couldn't create folder for $dirName")
+                continue
+            }
+
+            val records = calendar.readEvents(cal.id, changed)
+            var i = 0
+            for ((eventId, uid) in changed) {
+                onProgress(SyncProgress("Exporting events", i++, changed.size))
+                runCatching {
+                    val record = records[eventId] ?: return@runCatching
+                    val meta = metaByUid[uid]
+                    val hash = ICalCodec.contentHash(record)
+                    val mapping = mappingByUid[uid]
+                    if (mapping?.lastContentHash == hash) {
+                        // Content unchanged (e.g. just-imported): only refresh the cheap signal.
+                        val refreshed = mapping.copy(
+                            calendarDirName = dirName,
+                            localCalendarId = cal.id,
+                            localEventId = eventId,
+                            lastPhoneSignature = meta?.signature,
+                            lastSyncedAt = now(),
+                        )
+                        dao.upsertMapping(refreshed); mappingByUid[uid] = refreshed
+                        return@runCatching
+                    }
+                    val content = ICalCodec.encode(record)
+                    val docId = folder.write(treeUri, dirDocId, uid, content, mapping?.lastFileDocId)
+                        ?: run { errors++; logEvent(SyncEventType.ERROR, uid, "Failed to write file"); return@runCatching }
+                    val stat = folder.stat(treeUri, dirName, docId)
+                    val m = EventMapping(
+                        uid = uid,
+                        calendarDirName = dirName,
+                        localCalendarId = cal.id,
+                        localEventId = eventId,
+                        lastPhoneSignature = meta?.signature,
+                        lastFileDocId = docId,
+                        lastFileModified = stat?.modified ?: 0,
+                        lastFileSize = stat?.size ?: content.length.toLong(),
+                        lastContentHash = hash,
+                        deletedTombstone = false,
+                        lastSyncedAt = now(),
+                    )
+                    dao.upsertMapping(m); mappingByUid[uid] = m
+                    exported++
+                    logEvent(SyncEventType.EXPORT, uid, "Exported ${record.title ?: uid}")
+                }.onFailure { errors++; logEvent(SyncEventType.ERROR, uid, it.message ?: "export error") }
+            }
+        }
+
+        // ---- Phase B: folder -> device (skip uids the device already reconciled this cycle) ----
+        val toImport = filesStart.filter { !it.isConflict && it.uid !in handledUids }
+        toImport.forEachIndexed { i, rf ->
+            onProgress(SyncProgress("Importing files", i, toImport.size))
+            runCatching {
+                val mapping = mappingByUid[rf.uid]
+                val changed = mapping == null || mapping.lastFileDocId == null ||
+                    mapping.lastFileModified != rf.modified || mapping.lastFileSize != rf.size
+                if (!changed) return@runCatching
+
+                val text = folder.read(treeUri, rf.docId)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to read file"); return@runCatching }
+                val record = (ICalCodec.decode(text, rf.uid) ?: return@runCatching).copy(uid = rf.uid)
+                val hash = ICalCodec.contentHash(record)
+                if (mapping?.lastContentHash == hash) {
+                    val refreshed = mapping.copy(
+                        lastFileDocId = rf.docId, lastFileModified = rf.modified,
+                        lastFileSize = rf.size, lastSyncedAt = now(),
+                    )
+                    dao.upsertMapping(refreshed); mappingByUid[rf.uid] = refreshed
+                    return@runCatching
+                }
+                val targetCalId = targetCalendarForDir(rf.calendarDir, allCalendars)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "No target calendar for ${rf.calendarDir}"); return@runCatching }
+                val eventId = calendar.upsert(record, targetCalId, mapping?.localEventId)
+                    ?: run { errors++; logEvent(SyncEventType.ERROR, rf.uid, "Failed to write event"); return@runCatching }
+                val m = EventMapping(
+                    uid = rf.uid,
+                    calendarDirName = rf.calendarDir,
+                    localCalendarId = targetCalId,
+                    localEventId = eventId,
+                    // Leave the cheap signal null: next cycle Phase A re-reads it once, sees the
+                    // content hash already matches, and refreshes the signal without re-exporting.
+                    lastPhoneSignature = null,
+                    lastFileDocId = rf.docId,
+                    lastFileModified = rf.modified,
+                    lastFileSize = rf.size,
+                    lastContentHash = hash,
+                    deletedTombstone = false,
+                    lastSyncedAt = now(),
+                )
+                dao.upsertMapping(m); mappingByUid[rf.uid] = m
+                imported++
+                logEvent(SyncEventType.IMPORT, rf.uid, "Imported ${record.title ?: rf.uid}")
+            }.onFailure { errors++; logEvent(SyncEventType.ERROR, rf.uid, it.message ?: "import error") }
+        }
+
+        // ---- Phase C: deletions (recompute both sides so this cycle's writes aren't misread) ----
+        val deviceUids = collectDeviceUids(selected)
+        val filesAfter = folder.listAll(treeUri)
+        val filesNormal = filesAfter.filter { !it.isConflict }
+        val fileUids = filesNormal.map { it.uid }.toSet()
+        val fileDocByUid = filesNormal.associate { it.uid to it.docId }
+        val mappingsAfter = dao.getAllMappings()
+
+        // Only propagate deletions for events whose calendar directory is currently selected. A
+        // deselected calendar's directory is "frozen" — never deleted — so peers keep their data.
+        val tracked = mappingsAfter.filter {
+            !it.deletedTombstone && it.lastFileDocId != null && it.calendarDirName in selectedDirs
+        }
+
+        val deviceDeleteCandidates = tracked.count { it.uid in deviceUids && it.uid !in fileUids }
+        val fileDeleteCandidates = tracked.count { it.uid !in deviceUids && it.uid in fileUids }
+        val trackedOnDevice = tracked.count { it.uid in deviceUids }
+        val trackedOnFile = tracked.count { it.uid in fileUids }
+
+        val blockDeviceDeletions = deviceDeleteCandidates > 0 && (
+            fileUids.isEmpty() ||
+                (deviceDeleteCandidates >= DELETE_SAFETY_MIN && deviceDeleteCandidates * 2 >= trackedOnDevice)
+            )
+        val blockFileDeletions = fileDeleteCandidates > 0 && (
+            deviceUids.isEmpty() ||
+                (fileDeleteCandidates >= DELETE_SAFETY_MIN && fileDeleteCandidates * 2 >= trackedOnFile)
+            )
+        if (blockDeviceDeletions) {
+            errors++
+            logEvent(SyncEventType.ERROR, null,
+                "Safety stop: the folder is empty or incomplete — kept $deviceDeleteCandidates event(s).")
+        }
+        if (blockFileDeletions) {
+            errors++
+            logEvent(SyncEventType.ERROR, null,
+                "Safety stop: events read as empty or incomplete — kept $fileDeleteCandidates file(s).")
+        }
+
+        tracked.forEach { m ->
+            val onDevice = m.uid in deviceUids
+            val onFile = m.uid in fileUids
+            when {
+                onDevice && onFile -> Unit
+                onDevice && !onFile -> {
+                    if (blockDeviceDeletions) return@forEach
+                    if (m.localEventId != null && calendar.deleteEvent(m.localEventId)) {
+                        deletedDevice++
+                        logEvent(SyncEventType.DELETE_PHONE, m.uid, "Deleted event (file removed)")
+                    }
+                    dao.deleteMappingByUid(m.uid)
+                }
+                !onDevice && onFile -> {
+                    if (blockFileDeletions) return@forEach
+                    val docId = fileDocByUid[m.uid]
+                    if (docId != null && folder.delete(treeUri, docId)) {
+                        deletedFolder++
+                        logEvent(SyncEventType.DELETE_FILE, m.uid, "Deleted file (event removed)")
+                    }
+                    dao.deleteMappingByUid(m.uid)
+                }
+                else -> dao.deleteMappingByUid(m.uid)
+            }
+        }
+
+        // Prune dead tracking rows (event gone AND file gone) for selected dirs — pure bookkeeping.
+        mappingsAfter.forEach { m ->
+            if (!m.deletedTombstone && m.calendarDirName in selectedDirs &&
+                m.uid !in deviceUids && m.uid !in fileUids
+            ) {
+                dao.deleteMappingByUid(m.uid)
+            }
+        }
+
+        // ---- Phase D: reconcile Syncthing conflict files ----
+        val conflictFiles = filesAfter.filter { it.isConflict }
+        val conflictDocIds = conflictFiles.map { it.docId }.toSet()
+        dao.getConflicts().forEach { if (it.docId !in conflictDocIds) dao.deleteConflict(it.docId) }
+        conflictFiles.forEach { cf ->
+            dao.upsertConflict(
+                ConflictEntry(
+                    docId = cf.docId, fileName = cf.fileName, calendarDir = cf.calendarDir,
+                    uid = cf.uid, modified = cf.modified, firstSeen = now(),
+                ),
+            )
+        }
+        if (conflictFiles.isNotEmpty()) {
+            logEvent(SyncEventType.CONFLICT, null, "${conflictFiles.size} conflict file(s) need attention")
+        }
+
+        // Honest "events synced" figure: this device's events mirrored to a file, from live state.
+        val syncedNow = dao.getAllMappings().count {
+            !it.deletedTombstone && it.calendarDirName in selectedDirs && it.uid in deviceUids && it.uid in fileUids
+        }
+        settings.setSyncedCount(syncedNow)
+
+        // Record the settled state so the next idle tick can early-out. Re-scan since Phase A/B may
+        // have stamped UID_2445 / created events (which changes the scan terms).
+        val endScans = scan(selected, dirNames)
+        settings.setLastSyncSignature(signature(endScans.map { it.meta }, filesAfter))
+
+        dao.deleteEventsBefore(now() - 30L * 24 * 60 * 60 * 1000)
+
+        val msg = "↑$exported ↓$imported ✕device $deletedDevice ✕file $deletedFolder" +
+            (if (conflictFiles.isNotEmpty()) " ⚠${conflictFiles.size}" else "") +
+            (if (errors > 0) " (errors $errors)" else "")
+        settings.recordSyncResult(now(), msg)
+        SyncResult(
+            ok = errors == 0,
+            exported = exported,
+            imported = imported,
+            deletedOnDevice = deletedDevice,
+            deletedInFolder = deletedFolder,
+            conflicts = conflictFiles.size,
+            errors = errors,
+            message = msg,
+        )
+    }
+
+    /**
+     * Resolve one Syncthing conflict file. When [useFile] is true the file's event is imported into
+     * its calendar (overwriting the device copy); either way the conflict file is deleted and its
+     * entry cleared. Returns false if the folder is unavailable (nothing is changed).
+     */
+    suspend fun resolveConflict(conflict: ConflictEntry, useFile: Boolean): Boolean = mutex.withLock {
+        val cfg = settings.snapshot()
+        val treeUri = cfg.folderUri?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return@withLock false
+        if (!folder.isAccessible(treeUri)) return@withLock false
+        if (useFile && conflict.uid != null) {
+            val text = folder.read(treeUri, conflict.docId)
+            val record = text?.let { ICalCodec.decode(it, conflict.uid) }?.copy(uid = conflict.uid)
+            if (record != null) {
+                val targetCalId = targetCalendarForDir(conflict.calendarDir, calendar.listCalendars())
+                if (targetCalId != null) {
+                    val existing = dao.getMappingByUid(conflict.uid)
+                    calendar.upsert(record, targetCalId, existing?.localEventId)
+                    // Force the base <uid>.ics to be re-exported from the (now-updated) device copy.
+                    existing?.let { dao.upsertMapping(it.copy(lastContentHash = null, lastPhoneSignature = null)) }
+                }
+            }
+        }
+        folder.delete(treeUri, conflict.docId)
+        dao.deleteConflict(conflict.docId)
+        true
+    }
+
+    // ---- helpers ----
+
+    /** Assign each selected calendar a directory name, disambiguating display-name collisions. */
+    private fun assignDirNames(selected: List<CalendarInfo>): Map<Long, String> {
+        val used = HashSet<String>()
+        val out = LinkedHashMap<Long, String>()
+        // Deterministic order so two devices disambiguate identically.
+        selected.sortedWith(compareBy({ it.displayName.lowercase() }, { it.key })).forEach { cal ->
+            val base = FolderRepository.sanitizeDirName(cal.displayName)
+            var name = base
+            var n = 2
+            while (name in used) { name = "$base ($n)"; n++ }
+            used += name
+            out[cal.id] = name
+        }
+        return out
+    }
+
+    private fun scan(selected: List<CalendarInfo>, dirNames: Map<Long, String>): List<ScanEntry> =
+        selected.flatMap { cal ->
+            calendar.listEventScans(cal.id).map { ScanEntry(cal, dirNames.getValue(cal.id), it) }
+        }
+
+    private suspend fun collectDeviceUids(selected: List<CalendarInfo>): Set<String> {
+        val out = HashSet<String>()
+        for (cal in selected) {
+            calendar.listEventScans(cal.id).forEach { meta ->
+                val uid = meta.uid ?: dao.getMappingByLocalEvent(cal.id, meta.eventId)?.uid
+                if (uid != null) out += uid
+            }
+        }
+        return out
+    }
+
+    /** Reuse the uid from the backstop mapping for this local event, or generate + stamp a new one. */
+    private suspend fun resolveOrCreateUid(calendarId: Long, eventId: Long): String {
+        dao.getMappingByLocalEvent(calendarId, eventId)?.let { return it.uid }
+        val uid = calendar.newUid()
+        calendar.writeUid(eventId, uid) // best-effort; the Room mapping is the guaranteed backstop
+        return uid
+    }
+
+    private suspend fun ensureCalendarMapping(dirName: String, cal: CalendarInfo) {
+        val existing = dao.getCalendarMapping(dirName)
+        if (existing?.localCalendarId == cal.id) return
+        dao.upsertCalendarMapping(
+            CalendarMapping(
+                directoryName = dirName,
+                localCalendarId = cal.id,
+                accountType = cal.accountType,
+                accountName = cal.accountName,
+                displayName = cal.displayName,
+                isAppOwnedLocal = cal.isLocal && cal.accountName == CalendarRepository.LOCAL_ACCOUNT_NAME,
+            ),
+        )
+    }
+
+    /** Resolve which local calendar imports for [dirName] should land in, creating one if needed. */
+    private suspend fun targetCalendarForDir(dirName: String, allCalendars: List<CalendarInfo>): Long? {
+        dao.getCalendarMapping(dirName)?.localCalendarId?.let { id ->
+            if (allCalendars.any { it.id == id && it.isWritable }) return id
+        }
+        // Match an existing writable calendar whose sanitized name equals the directory.
+        allCalendars.firstOrNull { it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == dirName }
+            ?.let { match ->
+                ensureCalendarMapping(dirName, match)
+                return match.id
+            }
+        // Otherwise create an app-owned LOCAL calendar as the import target, and opt it into the
+        // selected set so a calendar received from a peer becomes fully bidirectional next cycle
+        // (exported, deletion-tracked) rather than import-only.
+        val newId = calendar.ensureLocalCalendar(dirName) ?: return null
+        dao.upsertCalendarMapping(
+            CalendarMapping(
+                directoryName = dirName, localCalendarId = newId,
+                accountType = "LOCAL", accountName = CalendarRepository.LOCAL_ACCOUNT_NAME,
+                displayName = dirName, isAppOwnedLocal = true,
+            ),
+        )
+        val createdKey = "LOCAL|${CalendarRepository.LOCAL_ACCOUNT_NAME}|$dirName"
+        settings.setSelectedCalendars(settings.snapshot().selectedCalendars + createdKey)
+        return newId
+    }
+
+    private suspend fun fail(reason: String): SyncResult {
+        settings.recordSyncResult(now(), "Skipped: $reason")
+        return SyncResult(ok = false, message = reason)
+    }
+
+    private suspend fun logEvent(type: SyncEventType, uid: String?, message: String) {
+        dao.insertEvent(SyncEvent(timestamp = now(), type = type.name, uid = uid, message = message))
+    }
+
+    private fun now() = System.currentTimeMillis()
+
+    companion object {
+        /** Below this many deletions we don't apply the "over half the set" bulk guard. */
+        private const val DELETE_SAFETY_MIN = 5
+
+        /**
+         * Order-independent fingerprint of the device + folder state. Any event add/edit/delete
+         * changes a per-event signature (so the device terms move); any file add/edit/delete/rename
+         * or a new conflict file changes the folder terms. Equal signatures ⇒ nothing to sync.
+         */
+        fun signature(events: List<EventMeta>, files: List<RemoteFile>): String {
+            val evSum = events.sumOf {
+                (it.uid?.hashCode()?.toLong() ?: it.eventId) * 1_000_003L + it.signature.hashCode().toLong()
+            }
+            val normal = files.filter { !it.isConflict }
+            val fileSum = normal.sumOf {
+                "${it.calendarDir}/${it.uid}".hashCode().toLong() * 131L + it.modified * 31L + it.size
+            }
+            val conflicts = files.size - normal.size
+            return "${events.size}|$evSum|${normal.size}|$fileSum|$conflicts"
+        }
+    }
+}

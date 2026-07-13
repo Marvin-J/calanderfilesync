@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Sync ring: two arcs -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M28,54 A26,26 0 0 1 80,54" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M80,54 A26,26 0 0 1 28,54" />
+
+    <!-- Arrowheads: right points down, left points up -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M73,54 L87,54 L80,62 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M35,54 L21,54 L28,46 Z" />
+
+    <!-- Calendar, centered inside the ring -->
+    <group
+        android:translateX="42"
+        android:translateY="42">
+        <!-- calendar body -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M4,4 h16 a2,2 0 0 1 2,2 v14 a2,2 0 0 1 -2,2 h-16 a2,2 0 0 1 -2,-2 v-14 a2,2 0 0 1 2,-2 Z" />
+        <!-- inner page (cut-out, tinted to background blue) -->
+        <path
+            android:fillColor="#FF3B5BA9"
+            android:pathData="M4,9 h16 v10.5 a1.5,1.5 0 0 1 -1.5,1.5 h-13 a1.5,1.5 0 0 1 -1.5,-1.5 Z" />
+        <!-- top binding rings -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M7,1 h2 v5 h-2 Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M15,1 h2 v5 h-2 Z" />
+        <!-- day dots -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M6.5,12 h3 v3 h-3 Z M14.5,12 h3 v3 h-3 Z M10.5,16 h3 v3 h-3 Z" />
+    </group>
+</vector>
