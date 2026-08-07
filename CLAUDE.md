@@ -56,8 +56,11 @@ forcing one resync after an upgrade. Phases:
 
 - **A — device → folder:** for each selected calendar, for each event whose cheap metadata
   `signature` changed, encode and write `<calendarDir>/<uid>.ics`.
-- **B — folder → device:** for each file whose mtime/size changed and is not owned by a still-present
-  device event this cycle, decode and upsert into the directory's target calendar.
+- **B — folder → device:** for each file whose mtime/size changed and was **not written by this
+  device in Phase A this cycle** (only files this device just exported are skipped — a file a peer
+  edited for an event still present here is still imported, which is how an Etar "this and future"
+  truncation of the original series propagates), decode and upsert into the directory's target
+  calendar.
 - **C — deletions:** propagate missing-on-one-side removals, gated by safety guards; only for
   currently-selected calendars (deselected calendars' directories are "frozen").
 - **D — conflicts:** record `*.sync-conflict-*.ics` for the UI; never auto-import them.

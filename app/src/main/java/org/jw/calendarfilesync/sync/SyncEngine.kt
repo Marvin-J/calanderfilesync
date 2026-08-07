@@ -112,7 +112,6 @@ class SyncEngine(
             val metaByUid = HashMap<String, EventMeta>()
             for (entry in calScans) {
                 val uid = entry.meta.uid ?: resolveOrCreateUid(cal.id, entry.meta.eventId)
-                handledUids += uid
                 metaByUid[uid] = entry.meta
                 val mapping = mappingByUid[uid]
                 if (mapping == null || mapping.lastPhoneSignature != entry.meta.signature) {
@@ -168,12 +167,20 @@ class SyncEngine(
                     )
                     dao.upsertMapping(m); mappingByUid[uid] = m
                     exported++
+                    // Mark this uid as pushed device->file this cycle so Phase B doesn't read the
+                    // file we just wrote straight back onto the device. Only *written* uids are
+                    // marked: an untouched device event whose file a peer edited stays eligible for
+                    // import (that's how "this and future" truncations and other peer edits arrive).
+                    handledUids += uid
                     logEvent(SyncEventType.EXPORT, uid, "Exported ${record.title ?: uid}")
                 }.onFailure { errors++; logEvent(SyncEventType.ERROR, uid, it.message ?: "export error") }
             }
         }
 
         // ---- Phase B: folder -> device (only for selected calendars' directories) ----
+        // Skip only files this device just wrote in Phase A (handledUids); a file a peer edited for
+        // an event still present here is imported so the peer's change (e.g. an Etar "this and
+        // future" truncation of the original series) reaches this device.
         val toImport = filesStart.filter {
             !it.isConflict && it.uid !in handledUids && it.calendarDir in dirToCalId
         }
