@@ -22,9 +22,12 @@ export ANDROID_HOME=~/androidbuild/sdk
 export PATH="$JAVA_HOME/bin:$PATH"
 GRADLE=~/androidbuild/gradle-8.13/bin/gradle   # use this, not ./gradlew (wrapper jar is absent)
 
-"$GRADLE" :app:assembleDebug --no-daemon                 # build APK
+"$GRADLE" :app:assembleDebug --no-daemon                 # build APK → app/build/outputs/apk/debug/app-debug.apk
 "$GRADLE" :app:testDebugUnitTest --no-daemon             # JVM unit tests
 "$GRADLE" :app:compileDebugKotlin --no-daemon            # fast compile-only check
+# single test class / method:
+"$GRADLE" :app:testDebugUnitTest --tests "org.jw.calendarfilesync.data.ical.ICalCodecTest" --no-daemon
+"$GRADLE" :app:testDebugUnitTest --tests "*.SyncSignatureTest.selectingANewCalendarChangesSignature" --no-daemon
 ```
 
 `adb` is at `~/androidbuild/sdk/platform-tools/adb`; `aapt2` at
@@ -43,9 +46,13 @@ instances for recurring series). `CalendarRepository` (CalendarContract) ⇄ `Ev
 
 **`SyncEngine.sync()` is the whole system** and runs as ordered phases in one mutex-guarded cycle
 (`sync/SyncEngine.kt`), with a **battery early-out**: it computes an order-independent
-`signature(events, files)` from the cheap per-calendar cursor scans + one folder listing it needs
-anyway, and if it equals the stored `lastSyncSignature`, it records "No changes" and returns.
-Phases:
+`signature(events, files, selectedDirs)` from the cheap per-calendar cursor scans + one folder
+listing it needs anyway, and if it equals the stored `lastSyncSignature`, it records "No changes"
+and returns. The signature counts **only files in selected calendars' directories** and folds in the
+selected-dir set — so selecting a new calendar whose files are already in the folder changes the
+signature and forces an import (skipping this was the "No changes" bug where a second imported
+calendar never synced). Changing the signature's string format also invalidates any stored value,
+forcing one resync after an upgrade. Phases:
 
 - **A — device → folder:** for each selected calendar, for each event whose cheap metadata
   `signature` changed, encode and write `<calendarDir>/<uid>.ics`.
