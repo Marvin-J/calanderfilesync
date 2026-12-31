@@ -101,7 +101,7 @@ fun FolderPickerDialog(
                     onClick = {
                         error = null
                         runCatching {
-                            pickerLauncher.launch(StorageAccess.pickerIntent(context))
+                            pickerLauncher.launch(StorageAccess.pickerIntent())
                         }.onFailure {
                             error = "无法打开系统文件选择器（${it.javaClass.simpleName}）。" +
                                 "请改用下方的「本机目录」方式。"
