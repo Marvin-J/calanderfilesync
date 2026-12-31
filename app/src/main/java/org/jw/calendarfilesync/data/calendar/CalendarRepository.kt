@@ -14,6 +14,7 @@ import org.jw.calendarfilesync.data.model.DtValue
 import org.jw.calendarfilesync.data.model.EventException
 import org.jw.calendarfilesync.data.model.EventRecord
 import org.jw.calendarfilesync.data.model.Reminder
+import org.jw.calendarfilesync.data.prefs.SyncWindow
 import java.util.TimeZone
 import java.util.UUID
 
@@ -160,8 +161,8 @@ class CalendarRepository(private val context: Context) {
      * [EventMeta.signature] folds in the event row, its reminders, its attendees, and any exception
      * rows — so any edit on any of those changes it. Opens no files and builds no records.
      */
-    fun listEventScans(calendarId: Long): List<EventMeta> {
-        val (masters, exceptionsByOriginal) = queryEventRows(calendarId)
+    fun listEventScans(calendarId: Long, window: SyncWindow? = null): List<EventMeta> {
+        val (masters, exceptionsByOriginal) = queryEventRows(calendarId, window)
         if (masters.isEmpty()) return emptyList()
         val ids = masters.keys + exceptionsByOriginal.values.flatten().map { it.eventId }
         val reminders = bulkReminders(ids)
@@ -181,6 +182,28 @@ class CalendarRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Which of [ids] still exist on the device (not deleted). Used to tell a real deletion apart
+     * from an event that merely fell outside the configured sync window. Projects `_ID` only, so
+     * it stays cheap even for a large calendar.
+     */
+    fun existingEventIds(calendarId: Long, ids: List<Long>): Set<Long> {
+        if (ids.isEmpty()) return emptySet()
+        val out = HashSet<Long>()
+        ids.chunked(400).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val args = (listOf(calendarId.toString()) + chunk.map { it.toString() }).toTypedArray()
+            resolver.query(
+                Events.CONTENT_URI,
+                arrayOf(Events._ID),
+                "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0 AND ${Events._ID} IN ($placeholders)",
+                args,
+                null,
+            )?.use { c -> while (c.moveToNext()) out += c.getLong(0) }
+        }
+        return out
+    }
+
     // ---- full read ----
 
     /**
@@ -188,9 +211,13 @@ class CalendarRepository(private val context: Context) {
      * exception instances. [uidByEventId] supplies the stable uid for each requested master; events
      * not listed are skipped. One cursor pass over the calendar regardless of how many are requested.
      */
-    fun readEvents(calendarId: Long, uidByEventId: Map<Long, String>): Map<Long, EventRecord> {
+    fun readEvents(
+        calendarId: Long,
+        uidByEventId: Map<Long, String>,
+        window: SyncWindow? = null,
+    ): Map<Long, EventRecord> {
         if (uidByEventId.isEmpty()) return emptyMap()
-        val (masters, exceptionsByOriginal) = queryEventRows(calendarId)
+        val (masters, exceptionsByOriginal) = queryEventRows(calendarId, window)
         val wantedExceptionIds = uidByEventId.keys.flatMap { exceptionsByOriginal[it].orEmpty() }.map { it.eventId }
         val ids = uidByEventId.keys + wantedExceptionIds
         val reminders = bulkReminders(ids)
@@ -310,7 +337,10 @@ class CalendarRepository(private val context: Context) {
     }
 
     /** One events cursor for [calendarId], split into masters (by _ID) and exceptions (by ORIGINAL_ID). */
-    private fun queryEventRows(calendarId: Long): Pair<Map<Long, EventRow>, Map<Long, List<EventRow>>> {
+    private fun queryEventRows(
+        calendarId: Long,
+        window: SyncWindow?,
+    ): Pair<Map<Long, EventRow>, Map<Long, List<EventRow>>> {
         val projection = arrayOf(
             Events._ID, Events.UID_2445, Events.TITLE, Events.DESCRIPTION, Events.EVENT_LOCATION,
             Events.DTSTART, Events.DTEND, Events.DURATION, Events.EVENT_TIMEZONE, Events.EVENT_END_TIMEZONE,
@@ -320,10 +350,27 @@ class CalendarRepository(private val context: Context) {
         )
         val masters = LinkedHashMap<Long, EventRow>()
         val exceptions = HashMap<Long, MutableList<EventRow>>()
+
+        val selection = StringBuilder("${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0")
+        val args = mutableListOf(calendarId.toString())
+        if (window != null) {
+            // Keep exception rows (ORIGINAL_ID set) and recurring masters (RRULE set) regardless of
+            // where the window sits: dropping an exception would make a peer regenerate a cancelled
+            // instance, and dropping an old series would hide an event that still repeats today.
+            selection.append(
+                " AND (${Events.ORIGINAL_ID} IS NOT NULL" +
+                    " OR (${Events.RRULE} IS NOT NULL AND ${Events.RRULE} != '')" +
+                    " OR (${Events.DTSTART} <= ?" +
+                    " AND COALESCE(${Events.DTEND}, ${Events.DTSTART}) >= ?))",
+            )
+            args += window.endMillis.toString()
+            args += window.startMillis.toString()
+        }
+
         resolver.query(
             Events.CONTENT_URI, projection,
-            "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0",
-            arrayOf(calendarId.toString()), null,
+            selection.toString(),
+            args.toTypedArray(), null,
         )?.use { c ->
             while (c.moveToNext()) {
                 val row = EventRow(

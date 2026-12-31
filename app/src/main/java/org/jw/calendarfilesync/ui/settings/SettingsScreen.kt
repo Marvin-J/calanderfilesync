@@ -1,8 +1,5 @@
 package org.jw.calendarfilesync.ui.settings
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,8 +46,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jw.calendarfilesync.AppContainer
 import org.jw.calendarfilesync.data.calendar.CalendarInfo
+import org.jw.calendarfilesync.data.files.StorageAccess
 import org.jw.calendarfilesync.data.prefs.SettingsRepository
 import org.jw.calendarfilesync.sync.SyncScheduler
+import org.jw.calendarfilesync.ui.storage.FolderPickerDialog
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -63,26 +62,24 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
     )
     val folderUri by container.settings.folderUri.collectAsStateWithLifecycle(null)
     val selectedKeys by container.settings.selectedCalendars.collectAsStateWithLifecycle(emptySet())
+    val pastDays by container.settings.windowPastDays.collectAsStateWithLifecycle(
+        SettingsRepository.DEFAULT_PAST_DAYS,
+    )
+    val futureDays by container.settings.windowFutureDays.collectAsStateWithLifecycle(
+        SettingsRepository.DEFAULT_FUTURE_DAYS,
+    )
 
     // Bumped after importing a folder calendar to reload the lists below.
     var refresh by remember { mutableStateOf(0) }
+    var showFolderPicker by remember { mutableStateOf(false) }
 
     // Load the device's calendars (off the main thread).
     val calendars by produceState<List<CalendarInfo>?>(initialValue = null, refresh) {
         value = withContext(Dispatchers.IO) { container.calendarRepository.listCalendars() }
     }
     // Calendars found in the sync folder that this device doesn't have yet.
-    val importable by produceState<List<String>?>(initialValue = null, refresh, folderUri) {
+    val importable by produceState<List<String>?>(null, refresh, folderUri) {
         value = withContext(Dispatchers.IO) { container.syncEngine.importableFolderCalendars() }
-    }
-
-    val folderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            container.folderRepository.persistPermission(uri)
-            scope.launch { container.settings.setFolderUri(uri.toString()) }
-        }
     }
 
     Scaffold(
@@ -125,11 +122,16 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             if (!imp.isNullOrEmpty()) {
                 HorizontalDivider()
                 SectionHeader("Available in the sync folder")
-                InfoText("Found in the folder but not on this device yet. Import to create an offline calendar and sync it.")
+                InfoText(
+                    "Found in the folder but not on this device yet. Import to create an offline " +
+                        "calendar and sync it.",
+                )
                 imp.forEach { dir ->
                     ImportRow(dir) {
                         scope.launch {
-                            val ok = withContext(Dispatchers.IO) { container.syncEngine.importFolderCalendar(dir) }
+                            val ok = withContext(Dispatchers.IO) {
+                                container.syncEngine.importFolderCalendar(dir)
+                            }
                             if (ok) SyncScheduler.syncNow(context)
                             refresh++
                         }
@@ -161,21 +163,100 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             }
 
             HorizontalDivider()
+            SectionHeader("Time range")
+            InfoText(
+                "Only events overlapping this window are exported/imported. Events outside it keep " +
+                    "their files — they are never treated as deleted.",
+            )
+            RangeRows(
+                label = "Past events",
+                selected = pastDays,
+                options = SettingsRepository.PAST_DAY_OPTIONS,
+                onSelect = { days ->
+                    scope.launch {
+                        container.settings.setWindowPastDays(days)
+                        SyncScheduler.syncNow(context)
+                    }
+                },
+            )
+            RangeRows(
+                label = "Future events",
+                selected = futureDays,
+                options = SettingsRepository.FUTURE_DAY_OPTIONS,
+                onSelect = { days ->
+                    scope.launch {
+                        container.settings.setWindowFutureDays(days)
+                        SyncScheduler.syncNow(context)
+                    }
+                },
+            )
+
+            HorizontalDivider()
             SectionHeader("Sync folder")
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                 Text(
-                    folderUri?.let { Uri.decode(it) } ?: "No folder selected",
+                    StorageAccess.displayName(folderUri) ?: "No folder selected",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(12.dp))
-                OutlinedButton(onClick = { folderLauncher.launch(null) }) {
+                OutlinedButton(onClick = { showFolderPicker = true }) {
                     Text(if (folderUri == null) "Choose folder" else "Change folder")
                 }
             }
+
             Spacer(Modifier.height(24.dp))
         }
     }
+
+    if (showFolderPicker) {
+        FolderPickerDialog(
+            container = container,
+            current = folderUri,
+            onPicked = { uri ->
+                showFolderPicker = false
+                scope.launch {
+                    container.settings.setFolderUri(uri)
+                    SyncScheduler.syncNow(context)
+                }
+            },
+            onDismiss = { showFolderPicker = false },
+        )
+    }
+}
+
+@Composable
+private fun RangeRows(
+    label: String,
+    selected: Int,
+    options: List<Int>,
+    onSelect: (Int) -> Unit,
+) {
+    Text(
+        label,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 20.dp, top = 8.dp, bottom = 4.dp),
+    )
+    options.forEach { days ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .selectable(selected = selected == days, onClick = { onSelect(days) })
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected == days, onClick = null)
+            Text(daysLabel(days), Modifier.padding(start = 12.dp))
+        }
+    }
+}
+
+private fun daysLabel(days: Int): String = when {
+    days < 0 -> "Unlimited"
+    days == 1 -> "1 day"
+    days % 365 == 0 && days >= 365 -> "${days / 365} year${if (days > 365) "s" else ""}"
+    else -> "$days days"
 }
 
 @Composable

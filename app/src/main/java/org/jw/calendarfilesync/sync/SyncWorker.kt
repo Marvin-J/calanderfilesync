@@ -12,9 +12,9 @@ import org.jw.calendarfilesync.data.db.SyncEventType
  * Runs a sync cycle as ordinary WorkManager background work.
  *
  * A calendar sync is short and local, so it deliberately does NOT start a foreground service —
- * that path (FGS type dataSync) is the main source of hard-to-diagnose crashes on Android
- * 14–16 and buys us nothing here. WorkManager already holds a wakelock and lets the worker
- * finish. Any failure is recorded to History so it can be seen in-app without a cable.
+ * that path (FGS type dataSync) is the main source of hard-to-diagnose crashes on Android 14–16 and
+ * buys us nothing here. WorkManager already holds a wakelock and lets the worker finish. Any failure
+ * is recorded to History so it can be seen in-app without a cable.
  */
 class SyncWorker(
     appContext: Context,
@@ -35,7 +35,13 @@ class SyncWorker(
                 )
             }
             val output = workDataOf(KEY_MESSAGE to result.message, KEY_OK to result.ok)
-            if (result.ok) Result.success(output) else Result.failure(output)
+            when {
+                result.ok -> Result.success(output)
+                // Transient trouble (folder momentarily unavailable, permission blip) deserves a
+                // backoff retry instead of burning a whole sync interval.
+                result.retryable -> Result.retry()
+                else -> Result.failure(output)
+            }
         } catch (t: Throwable) {
             runCatching {
                 container.syncDao.insertEvent(

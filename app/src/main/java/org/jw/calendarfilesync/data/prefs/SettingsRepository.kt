@@ -24,6 +24,10 @@ data class SyncSettings(
     val selectedCalendars: Set<String>,
     /** Signature of phone+folder state at the end of the last completed sync (for the early-out). */
     val lastSyncSignature: String?,
+    /** How many days of history to mirror; [SettingsRepository.UNLIMITED_DAYS] means no bound. */
+    val windowPastDays: Int,
+    /** How many days into the future to mirror; [SettingsRepository.UNLIMITED_DAYS] means no bound. */
+    val windowFutureDays: Int,
 )
 
 class SettingsRepository(private val context: Context) {
@@ -37,25 +41,51 @@ class SettingsRepository(private val context: Context) {
         val LAST_SYNC_RESULT = stringPreferencesKey("last_sync_result")
         val SYNCED_COUNT = intPreferencesKey("synced_count")
         val LAST_SYNC_SIGNATURE = stringPreferencesKey("last_sync_signature")
+        val WINDOW_PAST_DAYS = intPreferencesKey("window_past_days")
+        val WINDOW_FUTURE_DAYS = intPreferencesKey("window_future_days")
     }
 
     companion object {
         const val DEFAULT_INTERVAL_MINUTES = 60L
         const val MANUAL_ONLY = 0L
 
+        /** Sentinel meaning "no bound" for the sync time window. */
+        const val UNLIMITED_DAYS = -1
+        const val DEFAULT_PAST_DAYS = UNLIMITED_DAYS
+        const val DEFAULT_FUTURE_DAYS = UNLIMITED_DAYS
+
         /** Selectable intervals (minutes). 0 = manual only. 15 is WorkManager's floor. */
         val INTERVAL_OPTIONS = listOf(15L, 30L, 60L, 120L, 360L, 720L, 1440L, MANUAL_ONLY)
+
+        /** Selectable history depths, in days. -1 = unlimited. */
+        val PAST_DAY_OPTIONS = listOf(UNLIMITED_DAYS, 7, 30, 90, 365, 1825)
+
+        /** Selectable future depths, in days. -1 = unlimited. */
+        val FUTURE_DAY_OPTIONS = listOf(UNLIMITED_DAYS, 7, 30, 90, 365, 730)
     }
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[Keys.FOLDER_URI] }
+
     val intervalMinutes: Flow<Long> =
         context.dataStore.data.map { it[Keys.INTERVAL_MINUTES] ?: DEFAULT_INTERVAL_MINUTES }
+
     val selectedCalendars: Flow<Set<String>> =
         context.dataStore.data.map { it[Keys.SELECTED_CALENDARS] ?: emptySet() }
+
     val onboardingComplete: Flow<Boolean> =
         context.dataStore.data.map { it[Keys.ONBOARDING_COMPLETE] ?: false }
+
     val lastSyncAt: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_SYNC_AT] ?: 0L }
+
     val lastSyncResult: Flow<String?> = context.dataStore.data.map { it[Keys.LAST_SYNC_RESULT] }
+
+    /** Days of history to mirror, [UNLIMITED_DAYS] for everything. */
+    val windowPastDays: Flow<Int> =
+        context.dataStore.data.map { it[Keys.WINDOW_PAST_DAYS] ?: DEFAULT_PAST_DAYS }
+
+    /** Days into the future to mirror, [UNLIMITED_DAYS] for everything. */
+    val windowFutureDays: Flow<Int> =
+        context.dataStore.data.map { it[Keys.WINDOW_FUTURE_DAYS] ?: DEFAULT_FUTURE_DAYS }
 
     /** Number of this phone's events currently mirrored to a file, as of the last sync. */
     val syncedCount: Flow<Int> = context.dataStore.data.map { it[Keys.SYNCED_COUNT] ?: 0 }
@@ -67,6 +97,8 @@ class SettingsRepository(private val context: Context) {
             intervalMinutes = prefs[Keys.INTERVAL_MINUTES] ?: DEFAULT_INTERVAL_MINUTES,
             selectedCalendars = prefs[Keys.SELECTED_CALENDARS] ?: emptySet(),
             lastSyncSignature = prefs[Keys.LAST_SYNC_SIGNATURE],
+            windowPastDays = prefs[Keys.WINDOW_PAST_DAYS] ?: DEFAULT_PAST_DAYS,
+            windowFutureDays = prefs[Keys.WINDOW_FUTURE_DAYS] ?: DEFAULT_FUTURE_DAYS,
         )
     }
 
@@ -79,6 +111,12 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSelectedCalendars(keys: Set<String>) =
         context.dataStore.edit { it[Keys.SELECTED_CALENDARS] = keys }
+
+    suspend fun setWindowPastDays(days: Int) =
+        context.dataStore.edit { it[Keys.WINDOW_PAST_DAYS] = days }
+
+    suspend fun setWindowFutureDays(days: Int) =
+        context.dataStore.edit { it[Keys.WINDOW_FUTURE_DAYS] = days }
 
     suspend fun setOnboardingComplete(value: Boolean) =
         context.dataStore.edit { it[Keys.ONBOARDING_COMPLETE] = value }

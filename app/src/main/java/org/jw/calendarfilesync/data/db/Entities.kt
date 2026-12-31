@@ -5,8 +5,8 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * The record of what the app last synced for one event. This table — not the phone
- * and not the folder — is the arbiter of "has anything changed since last time".
+ * The record of what the app last synced for one event. This table — not the phone and not the
+ * folder — is the arbiter of "has anything changed since last time".
  */
 @Entity(
     tableName = "event_mapping",
@@ -33,6 +33,12 @@ data class EventMapping(
     val lastContentHash: String? = null,
     /** True once the event has been deleted on both sides (kept briefly to avoid resurrection). */
     val deletedTombstone: Boolean = false,
+    /**
+     * True when the event falls outside the configured sync window. Its file (and its device
+     * event) are left alone: no export, no import, and — crucially — no deletion propagation,
+     * because "not scanned" must never be mistaken for "deleted".
+     */
+    val outOfWindow: Boolean = false,
     val lastSyncedAt: Long = 0,
 )
 
