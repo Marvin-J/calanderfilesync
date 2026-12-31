@@ -9,6 +9,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,7 +36,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,9 +54,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jw.calendarfilesync.AppContainer
-import org.jw.calendarfilesync.data.files.StorageAccess
 import org.jw.calendarfilesync.sync.SyncScheduler
-import org.jw.calendarfilesync.ui.storage.FolderPickerDialog
+import org.jw.calendarfilesync.ui.folder.FolderPickerDialog
+import org.jw.calendarfilesync.ui.folder.folderDisplayName
+import org.jw.calendarfilesync.ui.folder.folderPathFromUri
+import org.jw.calendarfilesync.ui.folder.folderUriForPath
+import org.jw.calendarfilesync.ui.folder.hasAllFilesAccess
+import org.jw.calendarfilesync.ui.folder.openAllFilesAccessSettings
 
 @Composable
 fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
@@ -65,9 +69,10 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
 
     var calendarGranted by remember { mutableStateOf(hasCalendar(context)) }
     var notificationsGranted by remember { mutableStateOf(hasNotifications(context)) }
+    var allFilesGranted by remember { mutableStateOf(hasAllFilesAccess()) }
     var folderUri by remember { mutableStateOf<String?>(null) }
-    var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
     var showFolderPicker by remember { mutableStateOf(false) }
+    var batteryUnrestricted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
 
     // Re-check every permission when we return to this screen (e.g. after the system battery
     // dialog closes), so the checkmarks update without needing a second tap.
@@ -77,6 +82,7 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 calendarGranted = hasCalendar(context)
                 notificationsGranted = hasNotifications(context)
+                allFilesGranted = hasAllFilesAccess()
                 batteryUnrestricted = isBatteryUnrestricted(context)
             }
         }
@@ -85,7 +91,7 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
     }
 
     // Load any previously chosen folder.
-    LaunchedEffect(Unit) { folderUri = container.settings.folderUri.first() }
+    LaunchedFolderLoader(container) { folderUri = it }
 
     val calendarLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -94,6 +100,19 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
     val notificationsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted -> notificationsGranted = granted }
+
+    if (showFolderPicker) {
+        FolderPickerDialog(
+            initialPath = folderPathFromUri(folderUri),
+            onDismiss = { showFolderPicker = false },
+            onSelected = { path ->
+                val uri = folderUriForPath(path)
+                folderUri = uri
+                showFolderPicker = false
+                scope.launch { container.settings.setFolderUri(uri) }
+            },
+        )
+    }
 
     Scaffold { padding ->
         Column(
@@ -125,7 +144,6 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
                 },
             )
             Spacer(Modifier.height(12.dp))
-
             StepCard(
                 icon = Icons.Filled.Notifications,
                 title = "Notifications",
@@ -135,17 +153,28 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
                 onAction = { notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
             )
             Spacer(Modifier.height(12.dp))
-
+            StepCard(
+                icon = Icons.Filled.Folder,
+                title = "All files access",
+                subtitle = "Required so the app can read and write the sync folder.",
+                done = allFilesGranted,
+                actionLabel = if (allFilesGranted) "Granted" else "Grant",
+                onAction = { openAllFilesAccessSettings(context) },
+            )
+            Spacer(Modifier.height(12.dp))
             StepCard(
                 icon = Icons.Filled.Folder,
                 title = "Sync folder",
-                subtitle = StorageAccess.displayName(folderUri) ?: "Choose the folder Syncthing watches.",
+                subtitle = folderUri?.let { folderDisplayName(it) }
+                    ?: "Choose the folder Syncthing watches.",
                 done = folderUri != null,
                 actionLabel = if (folderUri != null) "Change" else "Choose",
-                onAction = { showFolderPicker = true },
+                onAction = {
+                    if (hasAllFilesAccess()) showFolderPicker = true
+                    else openAllFilesAccessSettings(context)
+                },
             )
             Spacer(Modifier.height(12.dp))
-
             StepCard(
                 icon = Icons.Filled.CheckCircle,
                 title = "Reliable background sync",
@@ -158,8 +187,8 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
                     requestBatteryExemption(context)
                 },
             )
-            Spacer(Modifier.height(28.dp))
 
+            Spacer(Modifier.height(28.dp))
             Button(
                 onClick = {
                     scope.launch {
@@ -185,18 +214,12 @@ fun OnboardingScreen(container: AppContainer, onFinished: () -> Unit) {
             }
         }
     }
+}
 
-    if (showFolderPicker) {
-        FolderPickerDialog(
-            container = container,
-            current = folderUri,
-            onPicked = { picked ->
-                showFolderPicker = false
-                folderUri = picked
-                scope.launch { container.settings.setFolderUri(picked) }
-            },
-            onDismiss = { showFolderPicker = false },
-        )
+@Composable
+private fun LaunchedFolderLoader(container: AppContainer, onLoaded: (String?) -> Unit) {
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        onLoaded(container.settings.folderUri.first())
     }
 }
 

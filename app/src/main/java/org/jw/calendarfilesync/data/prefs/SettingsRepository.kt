@@ -46,7 +46,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     companion object {
-        const val DEFAULT_INTERVAL_MINUTES = 60L
+        const val DEFAULT_INTERVAL_MINUTES = 15L
         const val MANUAL_ONLY = 0L
 
         /** Sentinel meaning "no bound" for the sync time window. */
@@ -65,18 +65,13 @@ class SettingsRepository(private val context: Context) {
     }
 
     val folderUri: Flow<String?> = context.dataStore.data.map { it[Keys.FOLDER_URI] }
-
     val intervalMinutes: Flow<Long> =
         context.dataStore.data.map { it[Keys.INTERVAL_MINUTES] ?: DEFAULT_INTERVAL_MINUTES }
-
     val selectedCalendars: Flow<Set<String>> =
         context.dataStore.data.map { it[Keys.SELECTED_CALENDARS] ?: emptySet() }
-
     val onboardingComplete: Flow<Boolean> =
         context.dataStore.data.map { it[Keys.ONBOARDING_COMPLETE] ?: false }
-
     val lastSyncAt: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_SYNC_AT] ?: 0L }
-
     val lastSyncResult: Flow<String?> = context.dataStore.data.map { it[Keys.LAST_SYNC_RESULT] }
 
     /** Days of history to mirror, [UNLIMITED_DAYS] for everything. */

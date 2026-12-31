@@ -28,6 +28,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -40,16 +41,23 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jw.calendarfilesync.AppContainer
 import org.jw.calendarfilesync.data.calendar.CalendarInfo
-import org.jw.calendarfilesync.data.files.StorageAccess
 import org.jw.calendarfilesync.data.prefs.SettingsRepository
 import org.jw.calendarfilesync.sync.SyncScheduler
-import org.jw.calendarfilesync.ui.storage.FolderPickerDialog
+import org.jw.calendarfilesync.ui.folder.FolderPickerDialog
+import org.jw.calendarfilesync.ui.folder.folderDisplayName
+import org.jw.calendarfilesync.ui.folder.folderPathFromUri
+import org.jw.calendarfilesync.ui.folder.folderUriForPath
+import org.jw.calendarfilesync.ui.folder.hasAllFilesAccess
+import org.jw.calendarfilesync.ui.folder.openAllFilesAccessSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,15 +79,39 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
 
     // Bumped after importing a folder calendar to reload the lists below.
     var refresh by remember { mutableStateOf(0) }
-    var showFolderPicker by remember { mutableStateOf(false) }
 
     // Load the device's calendars (off the main thread).
     val calendars by produceState<List<CalendarInfo>?>(initialValue = null, refresh) {
         value = withContext(Dispatchers.IO) { container.calendarRepository.listCalendars() }
     }
     // Calendars found in the sync folder that this device doesn't have yet.
-    val importable by produceState<List<String>?>(null, refresh, folderUri) {
+    val importable by produceState<List<String>?>(initialValue = null, refresh, folderUri) {
         value = withContext(Dispatchers.IO) { container.syncEngine.importableFolderCalendars() }
+    }
+
+    var allFilesGranted by remember { mutableStateOf(hasAllFilesAccess()) }
+    var showFolderPicker by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFilesGranted = hasAllFilesAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (showFolderPicker) {
+        FolderPickerDialog(
+            initialPath = folderPathFromUri(folderUri),
+            onDismiss = { showFolderPicker = false },
+            onSelected = { path ->
+                val uri = folderUriForPath(path)
+                showFolderPicker = false
+                scope.launch { container.settings.setFolderUri(uri) }
+            },
+        )
     }
 
     Scaffold(
@@ -122,16 +154,11 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             if (!imp.isNullOrEmpty()) {
                 HorizontalDivider()
                 SectionHeader("Available in the sync folder")
-                InfoText(
-                    "Found in the folder but not on this device yet. Import to create an offline " +
-                        "calendar and sync it.",
-                )
+                InfoText("Found in the folder but not on this device yet. Import to create an offline calendar and sync it.")
                 imp.forEach { dir ->
                     ImportRow(dir) {
                         scope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                container.syncEngine.importFolderCalendar(dir)
-                            }
+                            val ok = withContext(Dispatchers.IO) { container.syncEngine.importFolderCalendar(dir) }
                             if (ok) SyncScheduler.syncNow(context)
                             refresh++
                         }
@@ -195,33 +222,34 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             SectionHeader("Sync folder")
             Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                 Text(
-                    StorageAccess.displayName(folderUri) ?: "No folder selected",
+                    folderUri?.let { folderDisplayName(it) } ?: "No folder selected",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(12.dp))
-                OutlinedButton(onClick = { showFolderPicker = true }) {
+                if (!allFilesGranted) {
+                    Text(
+                        "“All files access” is required to pick and use the sync folder.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { openAllFilesAccessSettings(context) }) {
+                        Text("Grant all files access")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (hasAllFilesAccess()) showFolderPicker = true
+                        else openAllFilesAccessSettings(context)
+                    },
+                ) {
                     Text(if (folderUri == null) "Choose folder" else "Change folder")
                 }
             }
-
             Spacer(Modifier.height(24.dp))
         }
-    }
-
-    if (showFolderPicker) {
-        FolderPickerDialog(
-            container = container,
-            current = folderUri,
-            onPicked = { uri ->
-                showFolderPicker = false
-                scope.launch {
-                    container.settings.setFolderUri(uri)
-                    SyncScheduler.syncNow(context)
-                }
-            },
-            onDismiss = { showFolderPicker = false },
-        )
     }
 }
 
