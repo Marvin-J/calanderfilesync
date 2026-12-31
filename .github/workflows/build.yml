@@ -22,14 +22,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # ubuntu-latest 自带 Android SDK。这里只补齐 compileSdk 36 需要的包；
+      # 任一命令失败都不阻断构建 —— AGP 会在 licenses 已接受时自行下载缺失组件。
+      # 不使用 android-actions/setup-android：它会执行 `sdkmanager tools`，
+      # 而 "tools" 包已从 Google 仓库移除，会直接让整个 job 失败。
+      - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            for c in "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+                     "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+                     "/usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager"; do
+              if [ -x "$c" ]; then SDKMANAGER="$c"; break; fi
+            done
+          fi
+          echo "sdkmanager: ${SDKMANAGER:-not found}"
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" || true
+          fi
 
+      # gradle/wrapper/gradle-wrapper.jar 没有进仓库，所以用 setup-gradle 装 8.13，而不是 ./gradlew。
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
