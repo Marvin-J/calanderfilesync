@@ -33,6 +33,15 @@ data class CalendarInfo(
 ) {
     /** Stable within a device: two calendars with the same display name are disambiguated by account. */
     val key: String get() = "${accountType ?: ""}|${accountName ?: ""}|$displayName"
+
+    /**
+     * True for Exchange ActiveSync calendars (WeCom/Outlook etc.). Any write through the provider —
+     * even stamping UID_2445 or deleting an event — is synced to the server and can make it notify
+     * every attendee of a meeting update/cancellation, so these calendars are treated as
+     * export-only (device -> folder).
+     */
+    val isExchange: Boolean
+        get() = accountType?.contains("exchange", ignoreCase = true) == true
 }
 
 /** Cheap change-detection row for one master event: its stable [uid] (may be null until stamped)
@@ -58,6 +67,17 @@ data class EventMeta(
 class CalendarRepository(private val context: Context) {
 
     private val resolver get() = context.contentResolver
+
+    /**
+     * Collection URI for reading events. Passing `caller_is_syncadapter=true` makes CalendarProvider
+     * also return locally-created events that don't have a UID_2445 yet (plus soft-deleted rows —
+     * callers must keep filtering `DELETED = 0`). Without it, Android 16 hides such events from
+     * normal collection queries (e.g. events created by WeCom/Xiaomi Calendar), so they would
+     * never be exported.
+     */
+    private val eventsReadUri = Events.CONTENT_URI.buildUpon()
+        .appendQueryParameter(CalendarContract.CALLER_IS_SYNCADAPTER, "true")
+        .build()
 
     companion object {
         /**
@@ -194,7 +214,7 @@ class CalendarRepository(private val context: Context) {
             val placeholders = chunk.joinToString(",") { "?" }
             val args = (listOf(calendarId.toString()) + chunk.map { it.toString() }).toTypedArray()
             resolver.query(
-                Events.CONTENT_URI,
+                eventsReadUri,
                 arrayOf(Events._ID),
                 "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0 AND ${Events._ID} IN ($placeholders)",
                 args,
@@ -239,6 +259,96 @@ class CalendarRepository(private val context: Context) {
         }
         return out
     }
+
+    /**
+     * Find the (oldest) non-deleted master event in [calendarId] carrying [uid], or null.
+     * Used to adopt an event that already exists on the device when the Room mapping was lost
+     * (fresh install / cleared data) instead of inserting a duplicate copy.
+     */
+    fun findEventIdByUid(calendarId: Long, uid: String): Long? {
+        resolver.query(
+            eventsReadUri,
+            arrayOf(Events._ID),
+            "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0 AND ${Events.ORIGINAL_ID} IS NULL" +
+                " AND ${Events.UID_2445} = ?",
+            arrayOf(calendarId.toString(), uid),
+            "${Events._ID} ASC",
+        )?.use { c -> if (c.moveToFirst()) return c.getLong(0) }
+        return null
+    }
+
+    /**
+     * Existing master event with the same title/start/all-day whose UID is blank or already [uid].
+     * Covers providers that drop UID_2445 writes (e.g. Exchange/WeCom): after the mapping is lost
+     * this finds the original event instead of inserting a duplicate. Events carrying a different
+     * non-blank uid are never matched.
+     */
+    fun findEventIdByContent(calendarId: Long, record: EventRecord, uid: String): Long? {
+        val sb = StringBuilder(
+            "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0 AND ${Events.ORIGINAL_ID} IS NULL" +
+                " AND ${Events.DTSTART} = ? AND ${Events.ALL_DAY} = ?" +
+                " AND (${Events.UID_2445} IS NULL OR ${Events.UID_2445} = '' OR ${Events.UID_2445} = ?)",
+        )
+        val args = mutableListOf(
+            calendarId.toString(),
+            record.start.utcMillis.toString(),
+            if (record.allDay) "1" else "0",
+            uid,
+        )
+        if (record.title == null) {
+            sb.append(" AND ${Events.TITLE} IS NULL")
+        } else {
+            sb.append(" AND ${Events.TITLE} = ?")
+            args += record.title
+        }
+        resolver.query(
+            eventsReadUri, arrayOf(Events._ID), sb.toString(), args.toTypedArray(), "${Events._ID} ASC",
+        )?.use { c -> if (c.moveToFirst()) return c.getLong(0) }
+        return null
+    }
+
+    /**
+     * Groups of master events in [calendarId] that share the same app-stamped uid — leftovers of an
+     * older duplicate-import bug. Only groups without any real attendee rows are returned, so
+     * deleting the surplus rows cannot trigger meeting notifications. (Note: some providers set
+     * HAS_ATTENDEE_DATA / ORGANIZER on ordinary personal events, so those flags are not reliable —
+     * only rows in the Attendees table count.)
+     */
+    fun findDuplicateMasters(calendarId: Long): Map<String, List<Long>> {
+        val byUid = HashMap<String, MutableList<Long>>()
+        resolver.query(
+            eventsReadUri,
+            arrayOf(Events._ID, Events.UID_2445),
+            "${Events.CALENDAR_ID} = ? AND ${Events.DELETED} = 0 AND ${Events.ORIGINAL_ID} IS NULL" +
+                " AND ${Events.UID_2445} IS NOT NULL AND ${Events.UID_2445} != ''",
+            arrayOf(calendarId.toString()),
+            "${Events._ID} ASC",
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val uid = c.getStringOrNull(1) ?: continue
+                if (!uid.endsWith("@calendarfilesync")) continue
+                byUid.getOrPut(uid) { ArrayList() }.add(c.getLong(0))
+            }
+        }
+        return byUid.filter { (_, ids) -> ids.size > 1 && ids.none { eventHasAttendees(it) } }
+    }
+
+    /** True if the master event still exists on the device. */
+    fun eventExists(eventId: Long): Boolean =
+        resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, eventId), arrayOf(Events._ID), null, null, null)
+            ?.use { it.moveToFirst() } ?: false
+
+    /**
+     * True when the event has any real attendee row. On Exchange/WeCom calendars modifying or
+     * deleting such an event makes the server notify every attendee, so those rows must never be
+     * written by this app. Deliberately checks the Attendees table only: some providers set
+     * HAS_ATTENDEE_DATA / ORGANIZER on ordinary personal events too.
+     */
+    fun eventHasAttendees(eventId: Long): Boolean =
+        resolver.query(
+            Attendees.CONTENT_URI, arrayOf(Attendees._ID),
+            "${Attendees.EVENT_ID} = ?", arrayOf(eventId.toString()), null,
+        )?.use { it.moveToFirst() } ?: false
 
     /** Best-effort write of the stable UID back to [Events.UID_2445]. */
     fun writeUid(eventId: Long, uid: String): Boolean {
@@ -368,7 +478,7 @@ class CalendarRepository(private val context: Context) {
         }
 
         resolver.query(
-            Events.CONTENT_URI, projection,
+            eventsReadUri, projection,
             selection.toString(),
             args.toTypedArray(), null,
         )?.use { c ->
@@ -453,10 +563,6 @@ class CalendarRepository(private val context: Context) {
     }
 
     // ---- internals: writing ----
-
-    private fun eventExists(eventId: Long): Boolean =
-        resolver.query(ContentUris.withAppendedId(Events.CONTENT_URI, eventId), arrayOf(Events._ID), null, null, null)
-            ?.use { it.moveToFirst() } ?: false
 
     private fun baseValues(record: EventRecord, calendarId: Long): ContentValues = ContentValues().apply {
         put(Events.CALENDAR_ID, calendarId)

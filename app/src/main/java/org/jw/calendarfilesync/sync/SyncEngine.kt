@@ -102,6 +102,24 @@ class SyncEngine(
         val dirNames = assignDirNames(selected)
         val selectedDirs = dirNames.values.toSet()
 
+        // Repair duplicates left by older versions *before* the early-out: otherwise a state that
+        // was already recorded with duplicates would early-out forever and never clean them.
+        // Only same-uid event rows without any real attendees in non-Exchange calendars are
+        // touched, keeping the mapped row (or the oldest).
+        val mappingsForRepair = dao.getAllMappings().associateBy { it.uid }
+        for (cal in selected) {
+            if (cal.isExchange) continue
+            calendar.findDuplicateMasters(cal.id).forEach { (uid, ids) ->
+                val mapped = mappingsForRepair[uid]?.localEventId
+                val keep = if (mapped != null && mapped in ids) mapped else ids.first()
+                ids.filter { it != keep }.forEach { dupId ->
+                    if (calendar.deleteEvent(dupId)) {
+                        logEvent(SyncEventType.INFO, uid, "Removed duplicate event copy")
+                    }
+                }
+            }
+        }
+
         // Cheap reads we need regardless — reused for the early-out and the full cycle.
         val scans = scan(selected, dirNames, window)
         val filesStart = folder.listAll(treeUri)
@@ -121,6 +139,21 @@ class SyncEngine(
 
         val mappingByUid = dao.getAllMappings().associateBy { it.uid }.toMutableMap()
 
+        // Built lazily only when a device event has no uid and no mapping (e.g. fresh install with
+        // an Exchange/WeCom provider that drops UID_2445 writes): matches an existing folder file by
+        // content so the event keeps its old uid instead of generating a new one and duplicating.
+        val folderUidByContent: Map<String, String> by lazy(LazyThreadSafetyMode.NONE) {
+            val map = HashMap<String, String>()
+            for (rf in filesStart) {
+                if (rf.isConflict || rf.calendarDir !in selectedDirs) continue
+                val text = folder.read(treeUri, rf.docId) ?: continue
+                val rec = ICalCodec.decode(text, rf.uid) ?: continue
+                val key = contentKey(rf.calendarDir, rec.title, rec.start.utcMillis, rec.allDay)
+                map.putIfAbsent(key, rf.uid)
+            }
+            map
+        }
+
         // ---- Phase A: device -> folder ----
         val handledUids = HashSet<String>()
         for (cal in selected) {
@@ -132,7 +165,9 @@ class SyncEngine(
             val changed = LinkedHashMap<Long, String>() // eventId -> uid
             val metaByUid = HashMap<String, EventMeta>()
             for (entry in calScans) {
-                val uid = entry.meta.uid ?: resolveOrCreateUid(cal.id, entry.meta.eventId)
+                val uid = entry.meta.uid ?: resolveOrCreateUid(
+                    cal, entry.meta.eventId, dirName, folderUidByContent,
+                )
                 metaByUid[uid] = entry.meta
                 val mapping = mappingByUid[uid]
                 // A parked event that re-entered the window must be re-examined even when its
@@ -284,7 +319,41 @@ class SyncEngine(
                 }
 
                 val targetCalId = dirToCalId[rf.calendarDir] ?: return@runCatching
-                val eventId = calendar.upsert(record, targetCalId, mapping?.localEventId)
+                val targetCal = selected.firstOrNull { it.id == targetCalId } ?: return@runCatching
+                val existingId = mapping?.localEventId?.takeIf { calendar.eventExists(it) }
+                    ?: calendar.findEventIdByUid(targetCalId, rf.uid)
+                    ?: calendar.findEventIdByContent(targetCalId, record, rf.uid)
+                // On Exchange (WeCom/Outlook) calendars, personal events without attendees sync
+                // both ways (no one to notify), but meetings stay read-only: writing/deleting a
+                // meeting makes the server send updates/cancellations to every attendee.
+                val isMeeting = record.attendees.isNotEmpty() || record.organizer != null
+                val existingHasAttendees = existingId != null && calendar.eventHasAttendees(existingId)
+                if (targetCal.isExchange && (isMeeting || existingHasAttendees)) {
+                    // Remember the file state (pointing at the existing device row when one matches)
+                    // so we don't re-examine it every cycle.
+                    val m = EventMapping(
+                        uid = rf.uid,
+                        calendarDirName = rf.calendarDir,
+                        localCalendarId = targetCalId,
+                        localEventId = existingId,
+                        lastPhoneSignature = null,
+                        lastFileDocId = rf.docId,
+                        lastFileModified = rf.modified,
+                        lastFileSize = rf.size,
+                        lastContentHash = hash,
+                        deletedTombstone = false,
+                        outOfWindow = false,
+                        lastSyncedAt = now(),
+                    )
+                    dao.upsertMapping(m)
+                    mappingByUid[rf.uid] = m
+                    logEvent(
+                        SyncEventType.INFO, rf.uid,
+                        "Ignored file change: meeting events on ${targetCal.displayName} are read-only",
+                    )
+                    return@runCatching
+                }
+                val eventId = calendar.upsert(record, targetCalId, existingId)
                     ?: run {
                         errors++
                         logEvent(SyncEventType.ERROR, rf.uid, "Failed to write event")
@@ -370,6 +439,15 @@ class SyncEngine(
                 onDevice && onFile -> Unit
                 onDevice && !onFile -> {
                     if (blockDeviceDeletions) return@forEach
+                    // On Exchange/WeCom calendars, deleting a meeting would notify all attendees of
+                    // a cancellation; meetings therefore stay on the device. Personal events (no
+                    // attendees) are deleted normally.
+                    val calInfo = selected.firstOrNull { it.id == m.localCalendarId }
+                    if (calInfo?.isExchange == true &&
+                        (m.localEventId == null || calendar.eventHasAttendees(m.localEventId))
+                    ) {
+                        return@forEach
+                    }
                     if (m.localEventId != null && calendar.deleteEvent(m.localEventId)) {
                         deletedDevice++
                         logEvent(SyncEventType.DELETE_PHONE, m.uid, "Deleted event (file removed)")
@@ -469,10 +547,20 @@ class SyncEngine(
             // is the mapping's, or a device calendar matching the conflict's directory.
             val targetCalId = existing?.localCalendarId
                 ?: calendar.listCalendars().firstOrNull {
-                    it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == conflict.calendarDir
+                    it.isWritable && !it.isExchange &&
+                        FolderRepository.sanitizeDirName(it.displayName) == conflict.calendarDir
                 }?.id
                 ?: return@withLock false
-            val eventId = calendar.upsert(record, targetCalId, existing?.localEventId)
+            val existingEventId = existing?.localEventId?.takeIf { calendar.eventExists(it) }
+                ?: calendar.findEventIdByUid(targetCalId, uid)
+                ?: calendar.findEventIdByContent(targetCalId, record, uid)
+            // On an Exchange calendar, only personal events (no attendees) may be written.
+            if (calendar.listCalendars().firstOrNull { it.id == targetCalId }?.isExchange == true) {
+                val isMeeting = record.attendees.isNotEmpty() || record.organizer != null
+                val existingHasAttendees = existingEventId != null && calendar.eventHasAttendees(existingEventId)
+                if (isMeeting || existingHasAttendees) return@withLock false
+            }
+            val eventId = calendar.upsert(record, targetCalId, existingEventId)
                 ?: return@withLock false
             // Force the base <uid>.ics to be re-exported from the (now-updated) device copy.
             existing?.let {
@@ -557,13 +645,32 @@ class SyncEngine(
         return parked
     }
 
-    /** Reuse the uid from the backstop mapping for this local event, or generate + stamp a new one. */
-    private suspend fun resolveOrCreateUid(calendarId: Long, eventId: Long): String {
-        dao.getMappingByLocalEvent(calendarId, eventId)?.let { return it.uid }
+    /**
+     * Reuse the uid from the backstop mapping for this local event, adopt it from an existing
+     * folder file with identical content, or generate (and, where safe, stamp) a new one.
+     */
+    private suspend fun resolveOrCreateUid(
+        cal: CalendarInfo,
+        eventId: Long,
+        dirName: String,
+        folderUidByContent: Map<String, String>,
+    ): String {
+        dao.getMappingByLocalEvent(cal.id, eventId)?.let { return it.uid }
+        val record = calendar.readEvents(cal.id, mapOf(eventId to ""), null)[eventId]
+        if (record != null) {
+            folderUidByContent[contentKey(dirName, record.title, record.start.utcMillis, record.allDay)]
+                ?.let { return it }
+        }
         val uid = calendar.newUid()
-        calendar.writeUid(eventId, uid) // best-effort; the Room mapping is the guaranteed backstop
+        // Stamping UID_2445 is an event update. On Exchange calendars that makes the server send a
+        // meeting update to every attendee, so only local/legacy providers get the write; Room's
+        // mapping remains the identity backstop everywhere.
+        if (!cal.isExchange) calendar.writeUid(eventId, uid)
         return uid
     }
+
+    private fun contentKey(dirName: String, title: String?, startMillis: Long, allDay: Boolean): String =
+        "$dirName|$title|$startMillis|$allDay"
 
     private suspend fun ensureCalendarMapping(dirName: String, cal: CalendarInfo) {
         val existing = dao.getCalendarMapping(dirName)
@@ -604,7 +711,10 @@ class SyncEngine(
      */
     suspend fun importFolderCalendar(dirName: String): Boolean = mutex.withLock {
         val existing = calendar.listCalendars()
-            .firstOrNull { it.isWritable && FolderRepository.sanitizeDirName(it.displayName) == dirName }
+            .firstOrNull {
+                it.isWritable && !it.isExchange &&
+                    FolderRepository.sanitizeDirName(it.displayName) == dirName
+            }
         val key = if (existing != null) {
             ensureCalendarMapping(dirName, existing)
             existing.key

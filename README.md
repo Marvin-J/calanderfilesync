@@ -1,5 +1,7 @@
 # Calendar File Sync
 
+> 中文说明（含 fork 后的改进）：[README.zh-CN.md](README.zh-CN.md)
+
 An Android app that mirrors your device calendars to a folder — one directory per calendar, one
 iCalendar (`.ics`) file per event — so you can replicate that folder to other devices with
 [Syncthing](https://syncthing.net/) and keep calendars in sync **both ways**.
@@ -15,8 +17,8 @@ iCalendar (`.ics`) file per event — so you can replicate that folder to other 
   per-event last-modified timestamp, change detection uses a cheap per-event metadata signature
   (built from bulk cursor scans) plus the folder's directory metadata (modification time + size);
   events/files are read and encoded only when that cheap signal changed.
-- **Background** — runs on a schedule (hourly by default, configurable) via WorkManager ordinary
-  background work; restarts after reboot.
+- **Background** — runs on a schedule (15 min by default, configurable) via WorkManager ordinary
+  background work; restarts after reboot; also triggers near-real-time on calendar changes and on app foreground.
 - **Safe by design** — deletions are the only irreversible action, so the engine refuses to
   propagate them when a whole side reads as empty or a suspiciously large fraction would be wiped
   (a transient glitch, not a real mass delete). It logs a "Safety stop" instead.
@@ -88,7 +90,9 @@ to spot.
 ## Settings
 
 - **Calendars to sync** — multi-select list of the device's calendars (read-only ones are marked).
-- **Sync frequency:** 15 min / 30 min / 1 h (default) / 2 h / 6 h / 12 h / daily / manual only.
+- **Sync frequency:** 15 min (default) / 30 min / 1 h / 2 h / 6 h / 12 h / daily / manual only.
+- **Time range:** past/future window options (default Unlimited).
+- **All files access & in-app sync folder picker** (fixes system folder picker crashes on some ROMs).
 - **Change sync folder.**
 
 ## Architecture

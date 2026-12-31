@@ -64,6 +64,11 @@ import org.jw.calendarfilesync.ui.folder.openAllFilesAccessSettings
 fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val versionName = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull() ?: "unknown"
+    }
 
     val interval by container.settings.intervalMinutes.collectAsStateWithLifecycle(
         SettingsRepository.DEFAULT_INTERVAL_MINUTES,
@@ -248,6 +253,15 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                     Text(if (folderUri == null) "Choose folder" else "Change folder")
                 }
             }
+
+            HorizontalDivider()
+            SectionHeader("About")
+            Text(
+                "Calendar File Sync · Version $versionName",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+            )
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -330,7 +344,8 @@ private fun CalendarRow(cal: CalendarInfo, checked: Boolean, onToggle: (Boolean)
             Text(
                 buildString {
                     append(cal.accountName ?: cal.accountType ?: "Local")
-                    if (!cal.isWritable) append(" · read-only")
+                    if (cal.isExchange) append(" · personal events only (meetings read-only)")
+                    else if (!cal.isWritable) append(" · read-only")
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
